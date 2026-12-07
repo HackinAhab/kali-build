@@ -3,7 +3,7 @@
   git:
     repo: "{{ item.repo }}"
     dest: "{{ item.location }}"
-    force: true
+    force: false
   with_items:
     - "{{ github_repos }}"
   become: true
@@ -14,27 +14,30 @@
     state: directory
   register: build_dir
 
-- name: "Copying python script to download github releases"
-  copy:
-    src: "files/githubdownload.py"
-    dest: "{{ build_dir.path }}/githubdownload.py"
-    owner: root
-    group: root
-    mode: 0755
-  become: true
-  become_method: sudo
+- name: Download releases and clean up the helper
+  block:
+    - name: Install release downloader dependency
+      ansible.builtin.apt:
+        name: python3-requests
+        state: present
+      become: true
 
-- name: "Downloading github releases"
-  shell: "{{ build_dir.path }}/githubdownload.py {{ item.repo }} {{ item.regex }} {{ item.location }} {% if item.filename is defined %}{{ item.filename }}{% endif %}"
-  with_items:
-    - "{{ github_releases }}"
-  async: 45
-  poll: 0
-  become: true
-  become_method: sudo
+    - name: Copy release downloader
+      ansible.builtin.copy:
+        src: githubdownload.py
+        dest: "{{ build_dir.path }}/githubdownload.py"
+        mode: '0755'
 
-- name: Remove temporary build directory
-  ansible.builtin.file:
-    path: "{{ build_dir.path }}"
-    state: absent
-  when: build_dir.path is defined
+    - name: Downloading github releases
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/python3', build_dir.path + '/githubdownload.py', item.repo, item.regex, item.location] + ([item.filename] if item.filename is defined else []) }}"
+      loop: "{{ github_releases }}"
+      # Bounded, observed jobs: never remove the helper while a job is running.
+      async: 600
+      poll: 5
+      become: true
+  always:
+    - name: Remove temporary build directory
+      ansible.builtin.file:
+        path: "{{ build_dir.path }}"
+        state: absent

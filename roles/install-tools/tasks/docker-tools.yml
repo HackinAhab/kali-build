@@ -1,9 +1,30 @@
 ---
-- name: Move Gowitness to /opt
-  copy: 
-    src: "{{ role_path }}/files/gowitness"
-    dest: /opt/
-    mode: 0755
+- name: Create Gowitness directories
+  file:
+    path: /opt/gowitness/screenshots
+    state: directory
+    mode: '0755'
+  become: true
+
+- name: Copy Gowitness compose configuration
+  copy:
+    src: "{{ role_path }}/files/gowitness/docker-compose.yml"
+    dest: /opt/gowitness/docker-compose.yml
+    mode: '0644'
+  become: true
+
+- name: Check Gowitness database
+  stat:
+    path: /opt/gowitness/gowitness.sqlite3
+  register: gowitness_database
+  become: true
+
+- name: Initialize Gowitness database if absent
+  file:
+    path: /opt/gowitness/gowitness.sqlite3
+    state: touch
+    mode: '0644'
+  when: not gowitness_database.stat.exists
   become: true
   become_method: sudo
 
@@ -14,38 +35,82 @@
   register: output
   become: true
 
+- name: Create Bloodhound directory
+  file:
+    path: /opt/bloodhound
+    state: directory
+    mode: '0755'
+  become: true
+
+- name: Copy Bloodhound compose configuration
+  copy:
+    src: "{{ role_path }}/files/bloodhound/docker-compose.yml"
+    dest: /opt/bloodhound/docker-compose.yml
+    mode: '0644'
+    force: "{{ bloodhound_update_compose }}"
+    backup: true
+  become: true
+
 - name: Check if Bloodhound .env exists
   stat:
     path: "/opt/bloodhound/.env"
   register: bloodhound_installed
   become: true
 
-- name: Move Bloodhound to /opt
-  copy: 
-    src: "{{ role_path }}/files/bloodhound"
-    dest: /opt/
-    mode: 0755
-  become: true
-  become_method: sudo
-  when: bloodhound_installed.stat.exists == False
-
-- name: Generate Random Password
-  shell: "openssl rand -hex 16"
+- name: Generate Bloodhound password
+  command: openssl rand -hex 16
   register: random_password
   become: true
-  when: bloodhound_installed.stat.exists == False
+  no_log: true
+  when: not bloodhound_installed.stat.exists
 
-- name: Set Random Password
-  lineinfile:
-    path: "/opt/bloodhound/.env"
-    line: "{{ item.line }}"
-    regexp: "{{ item.regexp }}"
-    state: present
+- name: Prepare Bloodhound credentials without changing existing installations
   become: true
-  loop:
-    - {regexp: "^POSTGRES_PASSWORD=bloodhoundcommunityedition", line: "POSTGRES_PASSWORD={{ random_password.stdout }}"}
-    - {regexp: "^NEO4J_SECRET=bloodhoundcommunityedition", line: "NEO4J_SECRET={{ random_password.stdout }}"}
-  when: bloodhound_installed.stat.exists == False
+  no_log: true
+  when: not bloodhound_installed.stat.exists
+  block:
+    - name: Create private Bloodhound staging file
+      tempfile:
+        state: file
+        path: /opt/bloodhound
+        prefix: .credentials-
+      register: bloodhound_credentials_stage
+
+    - name: Stage Bloodhound environment defaults
+      copy:
+        src: "{{ role_path }}/files/bloodhound/.env"
+        dest: "{{ bloodhound_credentials_stage.path }}"
+        mode: '0600'
+
+    - name: Set staged Bloodhound passwords
+      lineinfile:
+        path: "{{ bloodhound_credentials_stage.path }}"
+        regexp: "^{{ item }}="
+        line: "{{ item }}={{ random_password.stdout }}"
+      loop:
+        - POSTGRES_PASSWORD
+        - NEO4J_SECRET
+
+    - name: Create Bloodhound credentials if absent
+      copy:
+        src: "{{ bloodhound_credentials_stage.path }}"
+        dest: /opt/bloodhound/.env
+        remote_src: true
+        force: false
+        mode: '0600'
+      no_log: true
+  always:
+    - name: Remove private Bloodhound staging file
+      file:
+        path: "{{ bloodhound_credentials_stage.path }}"
+        state: absent
+      when: bloodhound_credentials_stage.path is defined
+
+- name: Restrict Bloodhound environment permissions
+  file:
+    path: /opt/bloodhound/.env
+    mode: '0600'
+  become: true
 
 - name: Docker Compose up bloodhound
   community.docker.docker_compose_v2:

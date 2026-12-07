@@ -1,55 +1,98 @@
 ---
-- name: Get latest release number of CyberChef
-  shell: 
-    cmd: curl -I -s -L https://github.com/gchq/CyberChef/releases/latest/download | grep -i location | awk -F '/' '{print $NF}'
-    executable: /bin/bash
-  register: cyberchef_version
-  changed_when: false
-
-- name: Get Currently installed CyberChef version
-  shell: 
-    cmd: ls /opt/CyberChef/ | grep -i html | awk -F '_' '{print $2}' | cut -d '.' -f1-3
-    executable: /bin/bash
-  register: current_cyberchef_version
-  changed_when: false
-
-- name: Remove outdated CyberChef
-  file:
-    path: "/opt/CyberChef/"
-    state: absent
-  become: true
-  become_method: sudo
-  when: cyberchef_version.stdout != current_cyberchef_version.stdout
-
-- name: Download latest Cyberchef release
+- name: Get latest CyberChef release metadata
   uri:
-    url: "https://github.com/gchq/CyberChef/releases/latest/download/CyberChef_{{ cyberchef_version.stdout }}.zip"
-    dest: "/tmp/"
-    status_code: 200, 304
-  when: cyberchef_version.stdout != current_cyberchef_version.stdout
+    url: https://api.github.com/repos/gchq/CyberChef/releases/latest
+    return_content: true
+    status_code: 200
+  register: cyberchef_release
 
-- name: Create Destination Directory
-  file:
-    path: "/opt/CyberChef/"
-    state: directory
-    mode: 0755
-    owner: root
-    group: root
+- name: Select CyberChef ZIP assets
+  set_fact:
+    cyberchef_assets: "{{ cyberchef_release.json.assets | selectattr('name', 'match', '^CyberChef_.*\\.zip$') | list }}"
+
+- name: Validate CyberChef release asset
+  assert:
+    that:
+      - cyberchef_release.json.tag_name | default('') | length > 0
+      - cyberchef_assets | length == 1
+      - cyberchef_assets[0].browser_download_url is match('^https://github\\.com/gchq/CyberChef/releases/download/')
+
+- name: Check installed CyberChef version marker
+  stat:
+    path: /opt/CyberChef/.cyberchef-version
+  register: cyberchef_marker
   become: true
-  become_method: sudo
 
-- name: Unzip CyberChef
-  unarchive:
-    src: "/tmp/CyberChef_{{ cyberchef_version.stdout }}.zip"
-    dest: "/opt/CyberChef/"
-    remote_src: yes
-    creates: "/tmp/CyberChef_{{ cyberchef_version.stdout }}.html"
+- name: Read installed CyberChef version marker
+  slurp:
+    src: /opt/CyberChef/.cyberchef-version
+  register: cyberchef_installed
+  when: cyberchef_marker.stat.exists
   become: true
-  become_method: sudo
-  when: cyberchef_version.stdout != current_cyberchef_version.stdout
 
-- name: Clean up downloaded zip file
-  file:
-    path: "/tmp/CyberChef_{{ cyberchef_version.stdout }}.zip"
-    state: absent
-  when: cyberchef_version.stdout != current_cyberchef_version.stdout
+- name: Stage and install CyberChef release
+  when: not cyberchef_marker.stat.exists or (cyberchef_installed.content | default('') | b64decode | trim) != cyberchef_release.json.tag_name
+  become: true
+  block:
+    - name: Create CyberChef staging directory
+      tempfile:
+        state: directory
+        path: /opt
+        prefix: .cyberchef-stage-
+      register: cyberchef_stage
+
+    - name: Create extraction directory
+      file:
+        path: "{{ cyberchef_stage.path }}/release"
+        state: directory
+        mode: '0755'
+
+    - name: Download CyberChef ZIP to staging
+      get_url:
+        url: "{{ cyberchef_assets[0].browser_download_url }}"
+        dest: "{{ cyberchef_stage.path }}/release.zip"
+        mode: '0644'
+
+    - name: Extract CyberChef to staging
+      unarchive:
+        src: "{{ cyberchef_stage.path }}/release.zip"
+        dest: "{{ cyberchef_stage.path }}/release"
+        remote_src: true
+
+    - name: Find staged CyberChef HTML
+      find:
+        paths: "{{ cyberchef_stage.path }}/release"
+        patterns: 'CyberChef*.html'
+        file_type: file
+      register: cyberchef_html
+
+    - name: Validate staged CyberChef HTML
+      assert:
+        that:
+          - cyberchef_html.matched > 0
+
+    - name: Write staged CyberChef version marker
+      copy:
+        content: "{{ cyberchef_release.json.tag_name }}\n"
+        dest: "{{ cyberchef_stage.path }}/release/.cyberchef-version"
+        mode: '0644'
+
+    - name: Promote staged CyberChef
+      shell: |
+        set -eu
+        backup="{{ cyberchef_stage.path }}/previous"
+        if [ -e /opt/CyberChef ]; then mv /opt/CyberChef "$backup"; fi
+        if ! mv "{{ cyberchef_stage.path }}/release" /opt/CyberChef; then
+          if [ -e "$backup" ]; then mv "$backup" /opt/CyberChef; fi
+          exit 1
+        fi
+      args:
+        executable: /bin/sh
+      register: cyberchef_promotion
+
+  always:
+    - name: Clean CyberChef staging directory
+      file:
+        path: "{{ cyberchef_stage.path }}"
+        state: absent
+      when: cyberchef_stage.path is defined and not (cyberchef_promotion.failed | default(false))

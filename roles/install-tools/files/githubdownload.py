@@ -12,13 +12,16 @@ import io
 import os
 import re
 import tarfile, gzip, zipfile
+import shutil
+import stat
+from pathlib import Path, PurePosixPath
 
 def get_github_latest(repo):
     """
     Get the latest release metadata from Github, returns json.
     """
     url = f"https://api.github.com/repos/{repo}/releases/latest"
-    response = requests.get(url)
+    response = requests.get(url, timeout=(10, 120))
     response.raise_for_status()
     return response.json()
 
@@ -41,24 +44,27 @@ def get_http_binary_file(url):
     Get the binary file from the url. 
     Returns: the binary file in a BytesIO Object.
     """
-    response = requests.get(url)
+    response = requests.get(url, timeout=(10, 120))
     response.raise_for_status()
     return io.BytesIO(response.content)
 
-def get_gzip_name(compressed_data):
-    """
-    Get the name of the file inside the gzip file.
-    Returns: The name of the file. 
-    """
-    try:
-        gzip_header = compressed_data.getvalue()[:10]
-        if gzip_header.startswith(b"\x1f\x8b"):
-            name = compressed_data.getvalue()[10:].split(b'\x00', 1)[0].decode("utf-8")
-            return name        
-        raise Exception("Unable to identify compression type")
-    except Exception as e:
-        raise Exception(e)
-     
+def safe_output_path(directory, name):
+    """Reject archive traversal and existing symlinks before writing as root."""
+    relative = PurePosixPath(name)
+    if relative.is_absolute() or ".." in relative.parts or "\\" in name or ":" in name:
+        raise ValueError(f"Unsafe archive path: {name}")
+    base = Path(directory).resolve()
+    target = base.joinpath(*relative.parts)
+    if not target.resolve().is_relative_to(base):
+        raise ValueError(f"Unsafe archive path outside destination: {name}")
+    current = target
+    while current != base:
+        if current.is_symlink():
+            raise ValueError(f"Unsafe archive symlink: {name}")
+        current = current.parent
+    return target
+
+
 def extract_gz(compressed_data, output_directory, name=None):
     """
     Extract the gzip file.
@@ -66,10 +72,13 @@ def extract_gz(compressed_data, output_directory, name=None):
     """
     try:
         if not name:
-            name = get_gzip_name(compressed_data)
-        with gzip.open(compressed_data, "rb") as gz:
-            with open(output_directory + "/" + name, "wb") as f_out:
-                f_out.write(gz.read())
+            raise ValueError("An explicit output filename is required for gzip assets")
+        target = safe_output_path(output_directory, name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.GzipFile(fileobj=compressed_data, mode="rb") as gz:
+            with target.open("wb") as f_out:
+                shutil.copyfileobj(gz, f_out)
+        target.chmod(0o755)
     except Exception as e:
         raise Exception(e)
 
@@ -79,14 +88,24 @@ def extract_tar(compressed_data, out_file):
     Returns: Nothing
     """
     try:
-        gzip_header = compressed_data.getvalue()[:10]
-        if gzip_header.startswith(b"\x1f\x8b"):
-            with gzip.open(compressed_data, "rb") as gz:
-                with tarfile.open(fileobj=gz, mode="r:gz") as tar:
-                    tar.extractall(path=out_file)    
-                    return
-        else:
-            raise Exception("Unable to identify compression type")
+        with tarfile.open(fileobj=compressed_data, mode="r:gz") as tar:
+            members = tar.getmembers()
+            for member in members:
+                safe_output_path(out_file, member.name)
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(f"Unsafe archive link or special file: {member.name}")
+            for member in members:
+                target = safe_output_path(out_file, member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    source = tar.extractfile(member)
+                    if source is None:
+                        raise ValueError(f"Missing archive file data: {member.name}")
+                    with source, target.open("wb") as dest:
+                        shutil.copyfileobj(source, dest)
+                    target.chmod(0o755 if member.mode & 0o111 else 0o644)
     except Exception as e:
         raise Exception(e)
 
@@ -97,11 +116,20 @@ def extract_zip(compressed_data, out_file):
     """
     try:
         with zipfile.ZipFile(compressed_data, 'r') as zip_ref:
-            # If there is only one folder in the zip, go into the folder then extract it        
-            # dir = out_file.split("/")[-1] + "/"
-            # if zip_ref.infolist()[0].filename == dir:
-            #     zip_ref.start_dir = zip_ref.namelist()[0]                            
-            zip_ref.extractall(out_file)
+            for member in zip_ref.infolist():
+                safe_output_path(out_file, member.filename)
+                mode = member.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"Unsafe archive link: {member.filename}")
+            for member in zip_ref.infolist():
+                target = safe_output_path(out_file, member.filename)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zip_ref.open(member) as source, target.open("wb") as dest:
+                        shutil.copyfileobj(source, dest)
+                    target.chmod(0o755 if (member.external_attr >> 16) & 0o111 else 0o644)
     except Exception as e:
         raise Exception(e)
     
@@ -121,15 +149,17 @@ def get_github_release(repo, regex, output_directory, name=None):
         if url.endswith(".tar.gz"):
             extract_tar(f_bytes, output_directory)
         elif url.endswith(".gz"):
-            extract_gz(f_bytes, output_directory, name)
+            extract_gz(f_bytes, output_directory, name or url.split("/")[-1][:-3])
         elif url.endswith(".zip"):
             extract_zip(f_bytes, output_directory)
         else:
             if not name:
                 # If no name is provided, use the name from the url.
                 name = url.split("/")[-1]
-            with open(output_directory + "/" + name, "wb") as f_out:
+            target = safe_output_path(output_directory, name)
+            with target.open("wb") as f_out:
                 f_out.write(f_bytes.read())   
+            target.chmod(0o755)
     except Exception as e:
         raise Exception(e)
 

@@ -8,8 +8,6 @@
     - role: "roles/customize-browser"
     # - role: "roles/configure-logging"
     - role: gantsign.visual-studio-code
-    - role: "roles/configure-system"
-    - role: "roles/customize-terminal"
       users:
         - username: "{{ ansible_user_id }}" 
           visual_studio_code_extensions:
@@ -17,6 +15,8 @@
             - ms-python.python
             - GitHub.copilot
             - snyk-security.snyk-vulnerability-scanner
+    - role: "roles/configure-system"
+    - role: "roles/customize-terminal"
   post_tasks:
   - name: "Confirm restart lightdm"
     pause:
